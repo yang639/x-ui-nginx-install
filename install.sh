@@ -338,7 +338,7 @@ systemctl start nginx 2>/dev/null || true
 
 # 7. 签发证书
 echo -e "${YELLOW}[7/8] 签发 ECC 证书 (域名: ${DOMAIN})...${NC}"
-acme.sh --issue -d "$DOMAIN" -k ec-256 --webroot /var/www/html
+acme.sh --issue -d "$DOMAIN" -k ec-384 --webroot /var/www/html
 
 # 8. 安装证书并重载 nginx
 echo -e "${YELLOW}[8/8] 安装证书到 /etc/x-ui/ 并重载 nginx...${NC}"
