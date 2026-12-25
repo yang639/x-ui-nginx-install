@@ -1,6 +1,6 @@
 #!/bin/bash
 
-set -e
+set -Eeuo pipefail
 
 # 颜色
 RED='\033[0;31m'
@@ -8,29 +8,46 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
-# 生成随机 UUID
+fail() {
+    echo -e "${RED}[错误] $*${NC}" >&2
+    exit 1
+}
+trap 'fail "第 $LINENO 行执行失败（退出码 $?），请检查上方报错。"' ERR
+[[ $EUID == 0 ]] || fail "请使用 root 运行"
+[[ -d /run/systemd/system ]] || fail "需要 systemd"
+exec 9>/run/x-ui-nginx-install.lock
+flock -n 9 || fail "已有安装任务正在运行"
+
 gen_uuid() {
     cat /proc/sys/kernel/random/uuid
 }
 
-# 生成随机端口 (10000-65535)
 gen_port() {
-    echo $((RANDOM % 55536 + 10000))
+    local p hex
+    for _ in {1..100}; do
+        p=$(shuf -i 10000-65535 -n 1)
+        [[ $p != "${XRAY_PORT:-}" ]] || continue
+        printf -v hex '%04X' "$p"
+        if ! awk -v p=":$hex" '$2 ~ p"$" {found=1} END {exit !found}' /proc/net/tcp /proc/net/tcp6; then
+            echo "$p"
+            return
+        fi
+    done
+    fail "找不到空闲端口"
 }
 
-# 生成随机密码 (8 位字母数字)
 gen_pass() {
-    tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 8
+    od -An -N12 -tx1 /dev/urandom | tr -d ' \n'
 }
 
-clear
+clear || true
 echo -e "${GREEN}============================================${NC}"
 echo -e "${GREEN}   x-ui + Nginx + SSL 一键安装脚本${NC}"
 echo -e "${GREEN}============================================${NC}"
 echo ""
 
 # 绑定域名
-read -p "绑定域名：" DOMAIN
+read -r -p "绑定域名：" DOMAIN
 
 if [ -z "$DOMAIN" ]; then
     echo -e "${RED}[错误] 域名不能为空，请重新运行脚本。${NC}"
@@ -41,9 +58,16 @@ fi
 if [ -f /etc/x-ui/.installed ]; then
     echo -e "${RED}[错误] 检测到已安装 (${NC}/etc/x-ui/.installed${RED})${NC}"
     echo -e "${RED}       重复运行会覆盖证书和破坏数据库。${NC}"
-    echo -e "${RED}       如需强制重装: rm -f /etc/x-ui/.installed${NC}"
     exit 1
 fi
+
+DOMAIN=${DOMAIN,,}
+[[ ${#DOMAIN} -le 253 && $DOMAIN =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || fail "域名格式错误"
+for existing in /etc/{x-ui,x-ui-server} /usr/local/{x-ui,x-ui-server} /usr/bin/x-ui \
+    /{etc,lib,usr/lib}/systemd/system/x-ui{,-server}.service \
+    /etc/nginx/conf.d/x-ui.conf /var/www/x-ui /root/.acme.sh /usr/local/bin/acme.sh; do
+    [[ ! -e $existing && ! -L $existing ]] || fail "检测到已有文件或目录 $existing，停止安装以保护数据"
+done
 
 # 自动生成随机配置
 SPLIT_PATH=$(gen_uuid)       # 分流路径
@@ -65,146 +89,139 @@ echo ""
 
 # 1. 更新包列表并安装 curl
 echo -e "${YELLOW}[1/8] 更新包列表并安装 curl...${NC}"
-apt update && apt install curl -y
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+apt-get update
+apt-get install -y curl ca-certificates openssl python3 cron tar
+export DOMAIN SPLIT_PATH XRAY_PORT XUI_PORT
+export PANEL="http://127.0.0.1:$XUI_PORT"
+export TMP_XUI
+TMP_XUI=$(mktemp -d)
+trap 'rm -f "$TMP_XUI"/{panel.sh,server.sh,setup.py,node,uuid,acme.sh,cookies}; rmdir "$TMP_XUI"' EXIT
 
-# 2. 安装 x-ui（自动应答交互式安装）
 echo -e "${YELLOW}[2/8] 安装 x-ui...${NC}"
-printf 'y\n%s\n%s\n%s\n' "${XUI_USER}" "${XUI_PASS}" "${XUI_PORT}" | bash <(curl -Ls https://raw.githubusercontent.com/vaxilu/x-ui/master/install.sh)
+# 固定已核对的官方版本。预置监听配置，避免首次启动暴露默认端口。
+UPSTREAM=https://raw.githubusercontent.com/vaxilu/x-ui/67e539adfbaa31b12077003aa67a8b8c413aabd6
+curl -fsSL --retry 3 "$UPSTREAM/install-panel.sh" -o "$TMP_XUI/panel.sh"
+curl -fsSL --retry 3 "$UPSTREAM/install-server.sh" -o "$TMP_XUI/server.sh"
+install -d -m 700 /etc/x-ui
+printf '[web]\nlisten = 127.0.0.1:%s\n[database]\ntype = sqlite\npath = x-ui.db\n' \
+    "$XUI_PORT" > /etc/x-ui/x-ui.conf
+bash "$TMP_XUI/panel.sh" 1.0.2 </dev/null
 
-# ========== 配置 x-ui 面板 ==========
 echo -e "${YELLOW}[*] 配置 x-ui 面板...${NC}"
+cat > "$TMP_XUI/setup.py" <<'PY'
+import base64, http.client, json, os, socket, ssl, sys, time
+from pathlib import Path
+from urllib import request, error
 
-# 安装依赖
-apt install sqlite3 jq openssl -y
+env = os.environ
+tmp = Path(env["TMP_XUI"])
+domain = env["DOMAIN"]
+port = int(env["XRAY_PORT"])
+path = "/" + env["SPLIT_PATH"]
+opener = request.build_opener(request.ProxyHandler({}))
+token = ""
 
-# 等待 x-ui 完全启动并创建数据库
-sleep 5
+def api(route, body=None, method=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    data = None if body is None else json.dumps(body).encode()
+    req = request.Request(env["PANEL"] + "/api" + route, data, headers, method=method)
+    try:
+        with opener.open(req, timeout=25) as res:
+            return json.load(res)["data"]
+    except error.HTTPError as exc:
+        sys.exit(f"面板接口 {route} 失败，HTTP {exc.code} {exc.read(512).decode(errors='replace')}")
 
-# 端口已在安装时设为 XUI_PORT，无需再改
-XUI_PANEL_PORT="${XUI_PORT}"
+def login(name):
+    return api("/login", dict(username=name, password=env["XUI_PASS"]))["token"]
 
-# 从数据库读取凭据，读不到则用安装时传入的随机值
-_DB_USER=$(sqlite3 /etc/x-ui/x-ui.db "SELECT value FROM settings WHERE key='webUser'" 2>/dev/null)
-XUI_USER="${_DB_USER:-${XUI_USER}}"
-_DB_PASS=$(sqlite3 /etc/x-ui/x-ui.db "SELECT value FROM settings WHERE key='webPass'" 2>/dev/null)
-XUI_PASS="${_DB_PASS:-${XUI_PASS}}"
-echo -e "${YELLOW}[信息] x-ui 端口: ${XUI_PANEL_PORT}, 用户: ${XUI_USER}${NC}"
+def websocket():
+    with socket.create_connection(("127.0.0.1", 443), timeout=5) as raw:
+        with ssl.create_default_context().wrap_socket(raw, server_hostname=domain) as s:
+            key = base64.b64encode(os.urandom(16)).decode()
+            s.sendall((f"GET {path} HTTP/1.1\r\nHost: {domain}\r\nUpgrade: websocket\r\n"
+                       f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                       "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+            res = http.client.HTTPResponse(s)
+            res.begin()
+            if res.status != 101:
+                sys.exit(f"TLS WebSocket 握手失败，HTTP {res.status}")
 
+if sys.argv[1] == "create":
+    token = login("admin")
+    uid = api("/me")["id"]
+    api(f"/users/{uid}", dict(username=env["XUI_USER"], password=env["XUI_PASS"],
+                             role="admin", enabled=True), "PUT")
+    token = login(env["XUI_USER"])
+    version = api("/cores/xray/versions")["latest"]
+    group = api("/groups", dict(name="本机"))["id"]
+    plan = api("/plans", dict(name="默认", group_ids=[group], traffic_reset="never"))["id"]
+    user = api("/users", dict(username="vmess-local", role="user", enabled=True, plan_id=plan))
+    if user["status"] != "active" or not user["uuid"]:
+        sys.exit("VMess 用户未激活")
+    (tmp / "uuid").write_text(user["uuid"])
+    inbound = dict(enabled=True, listen="127.0.0.1", port=port, protocol="vmess",
+                   core="xray", transport=dict(type="ws", path=path), security=dict(type="none"))
+    node = api("/nodes", dict(name="本机", address=domain, group_ids=[group],
+                              xray_version=version, inbounds=[inbound]))
+    if node["install_version"] != "1.0.2":
+        sys.exit("面板与节点版本不一致")
+    (tmp / "node").write_text(str(node["id"]))
+    print(node["token"])
+elif sys.argv[1] == "link":
+    config = dict(v="2", ps=domain, add=domain, port=443, id=(tmp / "uuid").read_text(),
+                  aid="0", scy="auto", net="ws", type="none", host=domain, path=path,
+                  tls="tls", sni=domain)
+    print("vmess://" + base64.b64encode(json.dumps(config).encode()).decode())
+else:
+    token = login(env["XUI_USER"])
+    route = "/nodes/" + (tmp / "node").read_text()
+    for _ in range(90):
+        node = api(route)
+        for core in node["cores"]:
+            if core["core"] == "xray" and core["errors"]:
+                sys.exit(f"Xray 入站错误 {core['errors']}")
+            if (node["online"] and core["core"] == "xray" and core["online"]
+                    and core["version"] == node["xray_version"]):
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=2):
+                        pass
+                except OSError:
+                    continue
+                if sys.argv[1] == "final":
+                    websocket()
+                sys.exit(0)
+        time.sleep(2)
+    sys.exit("本机节点或 Xray 未就绪，请查看 journalctl -u x-ui-server -n 50")
+PY
 
-# 手动下载最新 Xray 二进制覆盖
-echo -e "${YELLOW}[信息] 下载最新 Xray...${NC}"
-set +e
-sqlite3 /etc/x-ui/x-ui.db "INSERT OR REPLACE INTO settings (key, value) VALUES ('xrayVersion', 'latest');" 2>/dev/null
-apt install unzip -y 2>/dev/null
-curl -L -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip" 2>/dev/null
-if [ -f /tmp/xray.zip ] && [ -s /tmp/xray.zip ]; then
-    unzip -o /tmp/xray.zip xray -d /tmp/ 2>/dev/null
-    if [ -f /tmp/xray ]; then
-        systemctl stop x-ui 2>/dev/null
-        \cp -f /tmp/xray /usr/local/x-ui/bin/xray-linux-amd64
-        chmod +x /usr/local/x-ui/bin/xray-linux-amd64
-        systemctl start x-ui 2>/dev/null
-        echo -e "${GREEN}[信息] Xray 已更新至最新版${NC}"
-    fi
-    rm -f /tmp/xray.zip /tmp/xray
-else
-    echo -e "${YELLOW}[警告] 无法下载最新 Xray，保留现有版本${NC}"
-fi
-set -e
-
-# 直接写入数据库添加入站 (绕过 API 兼容性问题)
-echo -e "${YELLOW}[信息] 添加入站规则 (直接写库)...${NC}"
-INBOUND_SETTINGS=$(jq -n --arg id "${SPLIT_PATH}" \
-  '{clients: [{id: $id, alterId: 0, security: "auto"}]}')
-INBOUND_STREAM=$(jq -n --arg path "/${SPLIT_PATH}" \
-  '{network: "ws", security: "none", wsSettings: {path: $path}}')
-INBOUND_SNIFF='{"enabled":true,"destOverride":["http","tls"]}'
-
-# 检测入站表名 (不同 x-ui 版本表名不同: inbound / inbounds 等)
-echo -e "${YELLOW}[调试] 数据库表列表:${NC}"
-sqlite3 /etc/x-ui/x-ui.db ".tables" 2>&1 || true
-INBOUND_TABLE=$(sqlite3 /etc/x-ui/x-ui.db ".tables" 2>/dev/null | tr ' ' '\n' | grep -i 'inbound' | head -1)
-if [ -z "${INBOUND_TABLE}" ]; then
-  echo -e "${RED}[错误] 找不到入站表，x-ui 数据库可能未初始化，请检查 x-ui 是否正常运行。${NC}"
-  echo -e "${YELLOW}[调试] 完整 schema:${NC}"
-  sqlite3 /etc/x-ui/x-ui.db ".schema" 2>&1 || true
-else
-  echo -e "${YELLOW}[调试] 检测到入站表: ${INBOUND_TABLE}${NC}"
-
-  # 检测列名是否使用 settings 还是其它
-  SCHEMA=$(sqlite3 /etc/x-ui/x-ui.db ".schema ${INBOUND_TABLE}" 2>/dev/null)
-  echo -e "${YELLOW}[调试] 表结构: ${SCHEMA}${NC}"
-
-  # 构建并执行 INSERT
-  cat > /tmp/xui-inbound.sql << SQLEOF
-INSERT INTO ${INBOUND_TABLE} (user_id, up, down, total, remark, enable, expiry_time, listen, port, protocol, settings, stream_settings, tag, sniffing)
-VALUES (1, 0, 0, 0, '', 1, 0, '127.0.0.1', ${XRAY_PORT}, 'vmess', '${INBOUND_SETTINGS}', '${INBOUND_STREAM}', 'inbound-${XRAY_PORT}', '${INBOUND_SNIFF}');
-SQLEOF
-
-  echo -e "${YELLOW}[调试] 写入的 SQL:${NC}"
-  cat /tmp/xui-inbound.sql
-
-  if sqlite3 /etc/x-ui/x-ui.db < /tmp/xui-inbound.sql 2>&1; then
-    INBOUND_COUNT=$(sqlite3 /etc/x-ui/x-ui.db "SELECT COUNT(*) FROM ${INBOUND_TABLE} WHERE port=${XRAY_PORT};" 2>/dev/null || echo "0")
-    echo -e "${GREEN}[信息] 入站添加成功 (端口 ${XRAY_PORT}，当前共 ${INBOUND_COUNT} 条)${NC}"
-  else
-    echo -e "${RED}[错误] 入站添加失败，尝试用 API 兜底...${NC}"
-    # API 兜底
-    LOGIN_RES=$(curl -s -c /tmp/xui-cookie -X POST \
-      "http://127.0.0.1:${XUI_PANEL_PORT}/login" \
-      --data-raw "user=${XUI_USER}&pass=${XUI_PASS}" 2>/dev/null || true)
-    if echo "${LOGIN_RES}" | grep -qiE '"success"\s*:\s*true'; then
-      curl -s -b /tmp/xui-cookie -X POST \
-        "http://127.0.0.1:${XUI_PANEL_PORT}/xui/inbound/add" \
-        -H "Content-Type: application/json" \
-        -d "$(jq -n \
-          --arg remark "" \
-          --arg protocol "vmess" \
-          --arg listen "127.0.0.1" \
-          --argjson port "${XRAY_PORT}" \
-          --argjson total 0 \
-          --argjson expiryTime 0 \
-          --arg settings "${INBOUND_SETTINGS}" \
-          --arg streamSettings "${INBOUND_STREAM}" \
-          --arg sniffing "${INBOUND_SNIFF}" \
-          '{up: 0, down: 0, total: $total, remark: $remark,
-            enable: true, expiryTime: $expiryTime,
-            listen: $listen, port: $port, protocol: $protocol,
-            settings: $settings, streamSettings: $streamSettings,
-            sniffing: $sniffing}')" > /dev/null 2>&1 || true
-      echo -e "${YELLOW}[信息] API 入站添加已尝试${NC}"
-    fi
-  fi
-  rm -f /tmp/xui-inbound.sql
-fi
-
-# 设置面板 URL 路径前缀
-sqlite3 /etc/x-ui/x-ui.db "INSERT OR REPLACE INTO settings (key, value) VALUES ('webBasePath', '/${XUI_PATH}');" 2>/dev/null || true
-
-# 最终重启 x-ui 使所有配置生效
-echo -e "${YELLOW}[信息] 保存配置并重启 x-ui...${NC}"
-systemctl restart x-ui 2>/dev/null || x-ui restart 2>/dev/null || true
-sleep 3
-
-VMESS_JSON=$(jq -n \
-  --arg add "${DOMAIN}" \
-  --argjson port 443 \
-  --arg id "${SPLIT_PATH}" \
-  --arg net "ws" \
-  --arg path "/${SPLIT_PATH}" \
-  --arg tls "tls" \
-  '{add: $add, port: $port, id: $id,
-    net: $net, path: $path, tls: $tls}')
-VMESS_LINK="vmess://$(echo -n "${VMESS_JSON}" | base64 -w 0)"
+wait_panel() {
+    for _ in {1..30}; do
+        if curl -fs --noproxy '*' --max-time 2 "$PANEL/" >/dev/null; then return; fi
+        sleep 1
+    done
+    fail "面板未就绪，请查看 journalctl -u x-ui -n 50"
+}
+wait_panel
+/usr/local/x-ui/x-ui reset-password -input <<<"$XUI_PASS"
+NODE_TOKEN=$(XUI_USER="$XUI_USER" XUI_PASS="$XUI_PASS" python3 "$TMP_XUI/setup.py" create)
+echo -e "${YELLOW}[信息] 安装本机节点及 Xray...${NC}"
+# 通过标准输入传入参数，避免节点令牌出现在进程命令行。
+{ printf 'set -- %q %q %q\n' "$PANEL" "$NODE_TOKEN" 1.0.2; cat "$TMP_XUI/server.sh"; } | bash
+unset NODE_TOKEN
+XUI_USER="$XUI_USER" XUI_PASS="$XUI_PASS" python3 "$TMP_XUI/setup.py" check
+VMESS_LINK=$(XUI_USER="$XUI_USER" XUI_PASS="$XUI_PASS" python3 "$TMP_XUI/setup.py" link)
 
 # 3. 安装 nginx
 echo -e "${YELLOW}[3/8] 安装 nginx...${NC}"
-apt install nginx -y
+apt-get install nginx -y
 
 # 创建伪装网盘登录页面
 echo -e "${YELLOW}[*] 创建伪装网盘登录页面...${NC}"
-mkdir -p /var/www/html
-cat > /var/www/html/index.html << 'HTMLEOF'
+mkdir -p /var/www/x-ui
+cat > /var/www/x-ui/index.html << 'HTMLEOF'
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -245,31 +262,12 @@ mkdir -p /etc/x-ui
 openssl req -x509 -nodes -days 1 -newkey rsa:2048 \
   -keyout /etc/x-ui/server.key \
   -out /etc/x-ui/server.crt \
-  -subj "/CN=${DOMAIN}" 2>/dev/null || true
+  -subj "/CN=${DOMAIN}"
 
 # 4. 生成 nginx 配置
 echo -e "${YELLOW}[4/8] 生成 nginx 配置...${NC}"
-cat > /etc/nginx/nginx.conf << NGINX_EOF
-user www-data;
-worker_processes auto;
-pid /run/nginx.pid;
-include /etc/nginx/modules-enabled/*.conf;
-
-events {
-    worker_connections 1024;
-}
-
-http {
-    sendfile on;
-    tcp_nopush on;
-    tcp_nodelay on;
-    keepalive_timeout 65;
-    types_hash_max_size 2048;
-
-    include /etc/nginx/mime.types;
-    default_type application/octet-stream;
-    gzip on;
-
+ENTRY_COOKIE=$(gen_uuid)
+(umask 077; cat > /etc/nginx/conf.d/x-ui.conf << NGINX_EOF
     server {
         listen 443 ssl;
 
@@ -283,13 +281,22 @@ http {
         ssl_protocols    TLSv1.2 TLSv1.3;
         ssl_prefer_server_ciphers off;
 
+        # 官方前端使用根路径路由。随机入口仅签发本域会话 Cookie。
+        location = /${XUI_PATH} {
+            add_header Set-Cookie "xui_entry=${ENTRY_COOKIE}; Path=/; Secure; HttpOnly; SameSite=Lax" always;
+            add_header Cache-Control no-store always;
+            return 302 /login;
+        }
+        location = /${XUI_PATH}/ { return 302 /${XUI_PATH}; }
+
         location / {
-            root /var/www/html;
+            error_page 418 = @panel;
+            if (\$cookie_xui_entry = "${ENTRY_COOKIE}") { return 418; }
+            root /var/www/x-ui;
             index index.html;
         }
 
-
-        location /${SPLIT_PATH} {
+        location = /${SPLIT_PATH} {
             proxy_redirect off;
             proxy_pass http://127.0.0.1:${XRAY_PORT};
             proxy_http_version 1.1;
@@ -300,30 +307,37 @@ http {
             proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         }
 
-        location /${XUI_PATH} {
+        location @panel {
             proxy_redirect off;
             proxy_pass http://127.0.0.1:${XUI_PORT};
             proxy_http_version 1.1;
             proxy_set_header Host \$host;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header X-Forwarded-For \$remote_addr;
         }
     }
 
     server {
         listen 80;
+        server_name ${DOMAIN};
         location /.well-known/ {
-               root /var/www/html;
+               root /var/www/x-ui;
             }
         location / {
                 rewrite ^(.*)\$ https://\$host\$1 permanent;
             }
     }
-}
 NGINX_EOF
+)
+nginx -t
+systemctl enable --now cron nginx
+systemctl reload nginx
 
 # 5. 安装 acme.sh
 echo -e "${YELLOW}[5/8] 安装 acme.sh...${NC}"
-curl https://get.acme.sh | sh
-ln -sf /root/.acme.sh/acme.sh /usr/local/bin/acme.sh
+curl -fsSL --retry 3 https://get.acme.sh -o "$TMP_XUI/acme.sh"
+sh "$TMP_XUI/acme.sh"
+ln -s /root/.acme.sh/acme.sh /usr/local/bin/acme.sh
 if [ ! -f /root/.acme.sh/acme.sh ]; then
   echo -e "${RED}[错误] acme.sh 安装失败，请检查网络。${NC}"
   exit 1
@@ -333,24 +347,40 @@ fi
 echo -e "${YELLOW}[6/8] 设置默认 CA 为 Let's Encrypt...${NC}"
 acme.sh --set-default-ca --server letsencrypt
 
-# 确保 nginx 在运行以响应证书验证
-systemctl start nginx 2>/dev/null || true
-
 # 7. 签发证书
 echo -e "${YELLOW}[7/8] 签发 ECC 证书 (域名: ${DOMAIN})...${NC}"
-acme.sh --issue -d "$DOMAIN" -k ec-384 --webroot /var/www/html
+acme.sh --issue -d "$DOMAIN" -k ec-384 --webroot /var/www/x-ui
 
 # 8. 安装证书并重载 nginx
 echo -e "${YELLOW}[8/8] 安装证书到 /etc/x-ui/ 并重载 nginx...${NC}"
 acme.sh --install-cert -d "$DOMAIN" --ecc \
     --key-file /etc/x-ui/server.key \
     --fullchain-file /etc/x-ui/server.crt \
-    --reloadcmd "systemctl enable nginx 2>/dev/null; systemctl force-reload nginx 2>/dev/null || systemctl start nginx"
+    --reloadcmd "nginx -t && systemctl reload nginx"
 
-# 最终重启 nginx 确保配置生效
-echo -e "${YELLOW}[*] 最终重启 nginx...${NC}"
-nginx -t 2>&1 || true
-systemctl restart nginx 2>/dev/null || systemctl start nginx 2>/dev/null || true
+nginx -t
+systemctl restart nginx
+systemctl restart x-ui
+wait_panel
+systemctl restart x-ui-server
+XUI_USER="$XUI_USER" XUI_PASS="$XUI_PASS" python3 "$TMP_XUI/setup.py" final
+for service in nginx x-ui x-ui-server cron; do
+    systemctl is-active --quiet "$service" || fail "$service 未运行"
+    systemctl is-enabled --quiet "$service" || fail "$service 未启用开机启动"
+done
+crontab -l | grep -F '/root/.acme.sh/acme.sh' | grep -- '--cron' >/dev/null || fail "未找到 acme.sh 续期任务"
+
+# 通过本机 Nginx 验证证书、随机入口、Cookie 和真实登录接口。
+https_local() {
+    curl --noproxy '*' --resolve "$DOMAIN:443:127.0.0.1" -fsS --max-time 15 "$@"
+}
+https_local -c "$TMP_XUI/cookies" -L "https://$DOMAIN/$XUI_PATH" | grep -i '<script' >/dev/null || fail "面板入口异常"
+printf '{"username":"%s","password":"%s"}' "$XUI_USER" "$XUI_PASS" |
+    https_local -b "$TMP_XUI/cookies" -H 'Content-Type: application/json' \
+        --data-binary @- "https://$DOMAIN/api/login" |
+    python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["data"]["token"] else 1)' || fail "HTTPS 面板登录失败"
+
+echo "installed" > /etc/x-ui/.installed
 
 echo ""
 echo -e "${GREEN}============================================${NC}"
@@ -367,8 +397,5 @@ echo -e "${GREEN}============================================${NC}"
 echo ""
 echo -e "  ${GREEN}${VMESS_LINK}${NC}"
 echo ""
-echo -e "${YELLOW}  证书将在 90 天后自动续期，无需手动操作。${NC}"
+echo -e "${YELLOW}  已启用证书自动续期，无需手动操作。${NC}"
 echo ""
-
-# 标记安装完成，防止重复运行
-echo "installed" > /etc/x-ui/.installed
