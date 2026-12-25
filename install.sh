@@ -63,6 +63,32 @@ fi
 
 DOMAIN=${DOMAIN,,}
 [[ ${#DOMAIN} -le 253 && $DOMAIN =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || fail "域名格式错误"
+case ${1:-} in
+    --resume)
+        # 只恢复已部署证书但未写入完成标记的安装，不重建任何服务。
+        conf=/etc/nginx/conf.d/x-ui.conf
+        for file in "$conf" /etc/x-ui/{x-ui.conf,x-ui.db,server.crt,server.key} \
+            /etc/x-ui-server/server.conf /root/.acme.sh/acme.sh; do
+            [[ -s $file ]] || fail "无法继续，缺少 $file"
+        done
+        grep -Fxq "        server_name $DOMAIN;" "$conf" || fail "域名与原安装不一致"
+        XUI_PATH=$(awk '$1=="location" && $2=="=" && $3 ~ /-xui$/ {print substr($3,2)}' "$conf")
+        SPLIT_PATH=$(awk '$1=="location" && $2=="=" && $3 ~ /^\/[a-f0-9-]+$/ {print substr($3,2)}' "$conf")
+        XUI_PORT=$(sed -n 's/^listen = 127\.0\.0\.1:\([0-9]*\)$/\1/p' /etc/x-ui/x-ui.conf)
+        XRAY_PORT=$(awk -F '[:;]' '/proxy_pass http:\/\// {print $3; exit}' "$conf")
+        [[ $XUI_PATH =~ ^[a-f0-9-]{36}-xui$ && $SPLIT_PATH =~ ^[a-f0-9-]{36}$ &&
+           $XUI_PORT =~ ^[0-9]{5}$ && $XRAY_PORT =~ ^[0-9]{5}$ ]] || fail "原安装配置不匹配"
+        read -r -p "原安装输出的 x-ui 账号：" XUI_USER
+        read -rs -p "原安装输出的 x-ui 密码：" XUI_PASS
+        echo
+        [[ $XUI_USER =~ ^[a-f0-9]{24}$ && $XUI_PASS =~ ^[a-f0-9]{24}$ ]] || fail "请输入原脚本生成的账号密码"
+        nginx -t
+        ;;
+    '') ;;
+    *) fail "未知参数 $1" ;;
+esac
+
+if [[ ${1:-} != --resume ]]; then
 for existing in /etc/{x-ui,x-ui-server} /usr/local/{x-ui,x-ui-server} /usr/bin/x-ui \
     /{etc,lib,usr/lib}/systemd/system/x-ui{,-server}.service \
     /etc/nginx/conf.d/x-ui.conf /var/www/x-ui /root/.acme.sh /usr/local/bin/acme.sh; do
@@ -92,12 +118,14 @@ echo -e "${YELLOW}[1/8] 更新包列表并安装 curl...${NC}"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
 apt-get update
 apt-get install -y curl ca-certificates openssl python3 cron tar
+fi
 export DOMAIN SPLIT_PATH XRAY_PORT XUI_PORT
 export PANEL="http://127.0.0.1:$XUI_PORT"
 export TMP_XUI
 TMP_XUI=$(mktemp -d)
 trap 'rm -f "$TMP_XUI"/{panel.sh,server.sh,setup.py,node,uuid,acme.sh,cookies}; rmdir "$TMP_XUI"' EXIT
 
+if [[ ${1:-} != --resume ]]; then
 echo -e "${YELLOW}[2/8] 安装 x-ui...${NC}"
 # 固定已核对的官方版本。预置监听配置，避免首次启动暴露默认端口。
 UPSTREAM=https://raw.githubusercontent.com/vaxilu/x-ui/67e539adfbaa31b12077003aa67a8b8c413aabd6
@@ -107,6 +135,7 @@ install -d -m 700 /etc/x-ui
 printf '[web]\nlisten = 127.0.0.1:%s\n[database]\ntype = sqlite\npath = x-ui.db\n' \
     "$XUI_PORT" > /etc/x-ui/x-ui.conf
 bash "$TMP_XUI/panel.sh" 1.0.2 </dev/null
+fi
 
 echo -e "${YELLOW}[*] 配置 x-ui 面板...${NC}"
 cat > "$TMP_XUI/setup.py" <<'PY'
@@ -170,6 +199,17 @@ if sys.argv[1] == "create":
         sys.exit("面板与节点版本不一致")
     (tmp / "node").write_text(str(node["id"]))
     print(node["token"])
+elif sys.argv[1] == "resume":
+    token = login(env["XUI_USER"])
+    users = api("/users?q=vmess-local")["items"]
+    user, = [u for u in users if u["username"] == "vmess-local" and u["status"] == "active"]
+    node, = [n for n in api("/nodes") if n["name"] == "本机" and n["address"] == domain]
+    route = "/nodes/" + str(node["id"])
+    if not any(i["enabled"] and i["protocol"] == "vmess" and i["port"] == port
+               and i["transport"].get("path") == path for i in api(route + "/inbounds")):
+        sys.exit("找不到原 VMess 入站，停止恢复")
+    (tmp / "node").write_text(str(node["id"]))
+    (tmp / "uuid").write_text(user["uuid"])
 elif sys.argv[1] == "link":
     config = dict(v="2", ps=domain, add=domain, port=443, id=(tmp / "uuid").read_text(),
                   aid="0", scy="auto", net="ws", type="none", host=domain, path=path,
@@ -205,6 +245,9 @@ wait_panel() {
     fail "面板未就绪，请查看 journalctl -u x-ui -n 50"
 }
 wait_panel
+if [[ ${1:-} == --resume ]]; then
+    XUI_USER="$XUI_USER" XUI_PASS="$XUI_PASS" python3 "$TMP_XUI/setup.py" resume
+else
 /usr/local/x-ui/x-ui reset-password -input <<<"$XUI_PASS"
 NODE_TOKEN=$(XUI_USER="$XUI_USER" XUI_PASS="$XUI_PASS" python3 "$TMP_XUI/setup.py" create)
 echo -e "${YELLOW}[信息] 安装本机节点及 Xray...${NC}"
@@ -212,7 +255,6 @@ echo -e "${YELLOW}[信息] 安装本机节点及 Xray...${NC}"
 { printf 'set -- %q %q %q\n' "$PANEL" "$NODE_TOKEN" 1.0.2; cat "$TMP_XUI/server.sh"; } | bash
 unset NODE_TOKEN
 XUI_USER="$XUI_USER" XUI_PASS="$XUI_PASS" python3 "$TMP_XUI/setup.py" check
-VMESS_LINK=$(XUI_USER="$XUI_USER" XUI_PASS="$XUI_PASS" python3 "$TMP_XUI/setup.py" link)
 
 # 3. 安装 nginx
 echo -e "${YELLOW}[3/8] 安装 nginx...${NC}"
@@ -363,12 +405,31 @@ systemctl restart nginx
 systemctl restart x-ui
 wait_panel
 systemctl restart x-ui-server
+fi
+VMESS_LINK=$(XUI_USER="$XUI_USER" XUI_PASS="$XUI_PASS" python3 "$TMP_XUI/setup.py" link)
 XUI_USER="$XUI_USER" XUI_PASS="$XUI_PASS" python3 "$TMP_XUI/setup.py" final
 for service in nginx x-ui x-ui-server cron; do
     systemctl is-active --quiet "$service" || fail "$service 未运行"
     systemctl is-enabled --quiet "$service" || fail "$service 未启用开机启动"
 done
-crontab -l | grep -F '/root/.acme.sh/acme.sh' | grep -- '--cron' >/dev/null || fail "未找到 acme.sh 续期任务"
+# 官方可能只给目录加引号，例如 "/root/.acme.sh"/acme.sh --cron。
+has_acme_cron() {
+    crontab -l | awk '
+        /^[[:space:]]*#/ {next}
+        {
+            gsub(/["\047]/, "")
+            cmd = ($1 ~ /^@/ ? 2 : 6)
+            if (($cmd == "/root/.acme.sh/acme.sh" || $cmd == "/usr/local/bin/acme.sh") &&
+                $(cmd+1) == "--cron" &&
+                ($0 !~ / --home[ \t]/ || $0 ~ / --home[ \t]+\/root\/\.acme\.sh\/?([ \t]|$)/)) found=1
+        }
+        END {exit !found}'
+}
+if ! has_acme_cron; then
+    echo "[信息] 尝试通过 acme.sh 补装续期任务..."
+    LC_ALL=C /root/.acme.sh/acme.sh --install-cronjob --home /root/.acme.sh
+    has_acme_cron || fail "未检测到有效的 root 续期任务，请检查 crontab -l"
+fi
 
 # 通过本机 Nginx 验证证书、随机入口、Cookie 和真实登录接口。
 https_local() {
